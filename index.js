@@ -160,7 +160,10 @@ function askForReply(messages, character, signal) {
             </select>
         </div>
         <textarea id="relay-prompt" class="text_pole" rows="7" readonly spellcheck="false"></textarea>
-        <label for="relay-answer">粘贴</label>
+        <div class="relay-row">
+            <label for="relay-answer">粘贴</label>
+            <label class="relay-format-option"><input type="checkbox" data-save-on-paste><span>粘贴后直接保存</span></label>
+        </div>
         <textarea id="relay-answer" class="text_pole" rows="6"></textarea>
         <div role="status" aria-live="polite"></div>
         <div class="relay-actions">
@@ -176,6 +179,8 @@ function askForReply(messages, character, signal) {
     const originalPrompt = JSON.stringify(messages, null, 2);
     const formatOption = dialog.querySelector('[data-code-block]');
     formatOption.checked = ctx.extensionSettings.manualRelay?.codeBlockReply === true;
+    const saveOnPaste = dialog.querySelector('[data-save-on-paste]');
+    saveOnPaste.checked = ctx.extensionSettings.manualRelay?.saveOnPaste === true;
 
     return new Promise((resolve, reject) => {
         let stopCounting = () => {};
@@ -215,11 +220,22 @@ function askForReply(messages, character, signal) {
             ctx.saveSettingsDebounced();
             refreshPrompt();
         };
-        reply.oninput = () => { save.disabled = !reply.value.trim(); };
-        save.onclick = () => {
+        saveOnPaste.onchange = () => {
+            const prefs = ctx.extensionSettings.manualRelay ??= {};
+            prefs.saveOnPaste = saveOnPaste.checked;
+            ctx.saveSettingsDebounced();
+        };
+        function submitReply() {
             if (chatIdentity() !== chat || signal?.aborted) return finish();
             if (reply.value.trim()) finish(processReply(reply.value, ctx.extensionSettings.manualRelay));
+        }
+        reply.oninput = event => {
+            save.disabled = !reply.value.trim();
+            if (saveOnPaste.checked && event.isTrusted && event.inputType === 'insertFromPaste' && !save.disabled) {
+                submitReply();
+            }
         };
+        save.onclick = submitReply;
         document.body.append(dialog);
         try {
             dialog.showModal();
