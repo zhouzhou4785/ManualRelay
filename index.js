@@ -145,14 +145,19 @@ function renderWaitingTurns() {
     if (!bar) {
         bar = document.createElement('div');
         bar.id = 'manual-relay-waiting';
-        form.before(bar);
+        form.prepend(bar);
     }
     bar.replaceChildren();
     for (const message of waiting) {
         const button = document.createElement('button');
         button.type = 'button';
-        button.className = 'menu_button';
-        button.textContent = '待回填 #' + chat.indexOf(message) + ' · ' + message.mes.trim().slice(0, 24);
+        const icon = document.createElement('i');
+        icon.className = 'fa-solid fa-reply';
+        icon.setAttribute('aria-hidden', 'true');
+        const label = document.createElement('span');
+        const excerpt = message.mes.trim().slice(0, 24);
+        label.textContent = '待回填 #' + chat.indexOf(message) + (excerpt ? ' · ' + excerpt : '');
+        button.append(icon, label);
         button.onclick = () => resumeTurn(message);
         bar.append(button);
     }
@@ -227,7 +232,10 @@ function askForReply(messages, character, signal, anchor = null) {
         <textarea id="relay-prompt" class="text_pole" rows="7" readonly spellcheck="false"></textarea>
         <div class="relay-row">
             <label for="relay-answer">粘贴</label>
-            <label class="relay-format-option"><input type="checkbox" data-save-on-paste><span>粘贴后直接保存</span></label>
+            <div class="relay-reply-options">
+                <label class="relay-format-option"><input type="checkbox" data-double-newlines><span>自动补齐双换行</span></label>
+                <label class="relay-format-option"><input type="checkbox" data-status-placeholder><span>补齐文末状态标记</span></label>
+            </div>
         </div>
         <textarea id="relay-answer" class="text_pole" rows="6"></textarea>
         <div role="status" aria-live="polite"></div>
@@ -253,8 +261,20 @@ function askForReply(messages, character, signal, anchor = null) {
     const originalPrompt = JSON.stringify(messages, null, 2);
     const formatOption = dialog.querySelector('[data-code-block]');
     formatOption.checked = previousDraft?.codeBlockReply ?? (ctx.extensionSettings.manualRelay?.codeBlockReply === true);
-    const saveOnPaste = dialog.querySelector('[data-save-on-paste]');
-    saveOnPaste.checked = ctx.extensionSettings.manualRelay?.saveOnPaste === true;
+    const doubleNewlines = dialog.querySelector('[data-double-newlines]');
+    const statusPlaceholder = dialog.querySelector('[data-status-placeholder]');
+    for (const [input, key] of [[doubleNewlines, 'doubleNewlines'], [statusPlaceholder, 'ensureStatusPlaceholder']]) {
+        input.checked = previousDraft?.[key] ?? ctx.extensionSettings.manualRelay?.[key] ?? false;
+        input.onchange = () => {
+            const prefs = ctx.extensionSettings.manualRelay ??= {};
+            prefs[key] = input.checked;
+            ctx.saveSettingsDebounced();
+        };
+    }
+    const replyOptions = () => ({
+        doubleNewlines: doubleNewlines.checked,
+        ensureStatusPlaceholder: statusPlaceholder.checked,
+    });
 
     return new Promise((resolve, reject) => {
         let stopCounting = () => {};
@@ -299,7 +319,7 @@ function askForReply(messages, character, signal, anchor = null) {
             if (!anchor || pending !== onAbort || chat !== chatIdentity() || !ctx.chat.includes(anchor)) return;
             dialog.inert = true;
             anchor.extra ??= {};
-            anchor.extra.manualRelayDraft = { character, messages, reply: reply.value, codeBlockReply: formatOption.checked };
+            anchor.extra.manualRelayDraft = { character, messages, reply: reply.value, codeBlockReply: formatOption.checked, ...replyOptions() };
             try {
                 await ctx.saveChat();
                 if (pending === onAbort) dismiss();
@@ -318,22 +338,11 @@ function askForReply(messages, character, signal, anchor = null) {
             ctx.saveSettingsDebounced();
             refreshPrompt();
         };
-        saveOnPaste.onchange = () => {
-            const prefs = ctx.extensionSettings.manualRelay ??= {};
-            prefs.saveOnPaste = saveOnPaste.checked;
-            ctx.saveSettingsDebounced();
-        };
-        function submitReply() {
+        save.onclick = () => {
             if (chatIdentity() !== chat || signal?.aborted) return finish();
-            if (reply.value.trim()) finish(processReply(reply.value, ctx.extensionSettings.manualRelay));
-        }
-        reply.oninput = event => {
-            save.disabled = !reply.value.trim();
-            if (saveOnPaste.checked && event.isTrusted && event.inputType === 'insertFromPaste' && !save.disabled) {
-                submitReply();
-            }
+            if (reply.value.trim()) finish(processReply(reply.value, replyOptions()));
         };
-        save.onclick = submitReply;
+        reply.oninput = () => { save.disabled = !reply.value.trim(); };
         document.body.append(dialog);
         try {
             dialog.showModal();
@@ -444,40 +453,10 @@ async function initializeMode() {
                 <label class="flex-container manual-relay-setting">
                     <input type="checkbox" id="manual-relay-mode"><span>启用</span>
                 </label>
-                <details class="manual-relay-reply-settings">
-                    <summary>回复处理设置</summary>
-                    <div class="manual-relay-options">
-                        <label class="flex-container manual-relay-setting" title="把单换行补成双换行，已有空行和代码块内部保持不变。">
-                            <input type="checkbox" id="manual-relay-double-newlines"><span>自动补齐双换行</span>
-                        </label>
-                        <label class="flex-container manual-relay-setting" title="文末缺少 &lt;StatusPlaceHolderImpl/&gt; 时自动补上，已有标记不会重复添加。">
-                            <input type="checkbox" id="manual-relay-status-placeholder"><span>补齐文末状态标记</span>
-                        </label>
-                    </div>
-                    <div class="manual-relay-settings-actions">
-                        <button type="button" class="menu_button" id="manual-relay-save-settings" title="保存后，在回复框点击“确定”时应用这些选项。">保存设置</button>
-                        <span role="status" aria-live="polite"></span>
-                    </div>
-                </details>
             </div>
         </div>`;
     const checkbox = drawer.querySelector('#manual-relay-mode');
     checkbox.checked = ctx.extensionSettings.manualRelay?.enabled ?? true;
-    const doubleNewlines = drawer.querySelector('#manual-relay-double-newlines');
-    const statusPlaceholder = drawer.querySelector('#manual-relay-status-placeholder');
-    const settingsStatus = drawer.querySelector('[role="status"]');
-    doubleNewlines.checked = ctx.extensionSettings.manualRelay?.doubleNewlines ?? false;
-    statusPlaceholder.checked = ctx.extensionSettings.manualRelay?.ensureStatusPlaceholder ?? false;
-    for (const input of [doubleNewlines, statusPlaceholder]) {
-        input.onchange = () => { settingsStatus.textContent = '有未保存的更改'; };
-    }
-    drawer.querySelector('#manual-relay-save-settings').onclick = () => {
-        const prefs = ctx.extensionSettings.manualRelay ??= {};
-        prefs.doubleNewlines = doubleNewlines.checked;
-        prefs.ensureStatusPlaceholder = statusPlaceholder.checked;
-        ctx.saveSettingsDebounced();
-        settingsStatus.textContent = '设置已保存';
-    };
     const toolbox = document.querySelector('#rm_extensions_block #chat-toolbox-extension-settings');
     if (toolbox) toolbox.after(drawer);
     else settingsPanel.append(drawer);

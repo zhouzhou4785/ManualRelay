@@ -106,27 +106,32 @@ function createHost(saved = { manualRelay: { enabled: false } }, fetchImpl = asy
     return { env, ctx, appended, requests, get persisted() { return persisted; } };
 }
 
-test('settings remain drafts until saved, survive reinitialization and can be disabled', async () => {
-    const host = createHost();
-    await host.env.initializeMode();
-    const drawer = host.appended[0];
-    const spacingInput = drawer.querySelector('#manual-relay-double-newlines');
-    const tagInput = drawer.querySelector('#manual-relay-status-placeholder');
-    assert.equal(spacingInput.checked, false);
-    assert.equal(tagInput.checked, false);
-    spacingInput.checked = tagInput.checked = true;
-    assert.equal(host.env.processReply('一\n二', host.ctx.extensionSettings.manualRelay), '一\n二');
-    drawer.querySelector('#manual-relay-save-settings').onclick();
+test('reply controls use existing settings, take effect on confirm and persist for later dialogs', async () => {
+    const host = createHost({ manualRelay: { enabled: false, ...spacing } });
+    const messages = [{ role: 'user', content: '测试' }];
+    const turn = host.env.askForReply(messages);
+    const dialog = host.appended[0];
+    const newline = dialog.querySelector('[data-double-newlines]');
+    const marker = dialog.querySelector('[data-status-placeholder]');
+    assert.equal(newline.checked, true);
+    assert.equal(marker.checked, false);
+    marker.checked = true;
+    marker.onchange();
+    dialog.querySelector('#relay-answer').value = '一\n二';
+    dialog.querySelector('[data-save]').onclick();
+    assert.equal(await turn, '一\n\n二\n\n' + tag);
     const restored = createHost(host.persisted);
-    await restored.env.initializeMode();
-    const restoredDrawer = restored.appended[0];
-    assert.equal(restoredDrawer.querySelector('#manual-relay-double-newlines').checked, true);
-    assert.equal(restoredDrawer.querySelector('#manual-relay-status-placeholder').checked, true);
-    restoredDrawer.querySelector('#manual-relay-double-newlines').checked = false;
-    restoredDrawer.querySelector('#manual-relay-status-placeholder').checked = false;
-    restoredDrawer.querySelector('#manual-relay-save-settings').onclick();
-    assert.equal(restored.persisted.manualRelay.doubleNewlines, false);
-    assert.equal(restored.persisted.manualRelay.ensureStatusPlaceholder, false);
+    const next = restored.env.askForReply(messages);
+    const again = restored.appended[0];
+    assert.equal(again.querySelector('[data-status-placeholder]').checked, true);
+    for (const selector of ['[data-double-newlines]', '[data-status-placeholder]']) {
+        const option = again.querySelector(selector);
+        option.checked = false;
+        option.onchange();
+    }
+    again.querySelector('#relay-answer').value = '一\n二';
+    again.querySelector('[data-save]').onclick();
+    assert.equal(await next, '一\n二');
     assert.equal(restored.persisted.manualRelay.enabled, false);
 });
 
@@ -370,41 +375,17 @@ test('code block preference adds one final line to preview, clipboard and token 
     assert.equal(await next, '下一轮');
 });
 
-test('saving on native paste is opt-in, remembers the choice and uses normal reply processing', async () => {
-    const host = createHost({ manualRelay: { ...spacing } });
-    const messages = [{ role: 'user', content: '测试' }];
-    const pending = host.env.askForReply(messages);
+test('pasting with an old saveOnPaste preference waits for explicit confirmation', async () => {
+    const host = createHost({ manualRelay: { saveOnPaste: true } });
+    const turn = host.env.askForReply([{ role: 'user', content: '测试' }]);
     const dialog = host.appended[0];
+    assert.doesNotMatch(dialog.innerHTML, /data-save-on-paste/);
     const field = dialog.querySelector('#relay-answer');
-    const option = dialog.querySelector('[data-save-on-paste]');
-    const paste = { inputType: 'insertFromPaste', isTrusted: true };
-    assert.equal(option.checked, false);
-    field.value = '草稿';
-    field.oninput(paste);
-    assert.equal(dialog.open, true);
-    option.checked = true;
-    option.onchange();
-    field.oninput({ inputType: 'insertText', isTrusted: true });
-    field.oninput({ ...paste, isTrusted: false });
-    assert.equal(dialog.open, true);
-    field.value = '  ';
-    field.oninput(paste);
-    assert.equal(dialog.open, true);
+    const save = dialog.querySelector('[data-save]');
     field.value = '第一行\n第二行';
-    field.oninput(paste);
-    assert.equal(await pending, '第一行\n\n第二行');
-    assert.equal(dialog.open, false);
-    const restored = createHost(host.persisted);
-    const next = restored.env.askForReply(messages);
-    const nextDialog = restored.appended[0];
-    const nextOption = nextDialog.querySelector('[data-save-on-paste]');
-    assert.equal(nextOption.checked, true);
-    nextOption.checked = false;
-    nextOption.onchange();
-    const reply = nextDialog.querySelector('#relay-answer');
-    reply.value = '手动确认';
-    reply.oninput(paste);
-    assert.equal(nextDialog.open, true);
-    nextDialog.querySelector('[data-save]').onclick();
-    assert.equal(await next, '手动确认');
+    field.oninput({ inputType: 'insertFromPaste', isTrusted: true });
+    assert.equal(dialog.open, true);
+    assert.equal(save.disabled, false);
+    save.onclick();
+    assert.equal(await turn, field.value);
 });
