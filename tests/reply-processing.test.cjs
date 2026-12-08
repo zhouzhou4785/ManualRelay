@@ -298,3 +298,36 @@ test('counting exact copied JSON does not block copying or submitting, and close
     assert.equal(host.requests[0].init.signal.aborted, true);
     await settle();
 });
+
+test('code block preference adds one final line to preview, clipboard and token input', async () => {
+    const messages = [{ role: 'user', content: '原文\n第二行' }];
+    const original = JSON.stringify(messages, null, 2);
+    const withInstruction = original + '\n\n把整条回复放进纯文本代码块里输出';
+    const host = createHost();
+    const pending = host.env.askForReply(messages);
+    const dialog = host.appended[0];
+    const option = dialog.querySelector('[data-code-block]');
+    let copied;
+    host.env.navigator = { clipboard: { async writeText(text) { copied = text; } } };
+    assert.equal(option.checked, false);
+    for (const enabled of [true, false, true]) {
+        option.checked = enabled;
+        option.onchange();
+        const expected = enabled ? withInstruction : original;
+        assert.equal(dialog.querySelector('#relay-prompt').value, expected);
+        assert.equal(JSON.parse(host.requests.at(-1).init.body).text, expected);
+        await dialog.querySelector('[data-copy]').onclick();
+        assert.equal(copied, expected);
+    }
+    dialog.querySelector('#relay-answer').value = '回复原文';
+    dialog.querySelector('[data-save]').onclick();
+    assert.equal(await pending, '回复原文');
+    const restored = createHost(host.persisted);
+    const next = restored.env.askForReply(messages);
+    const nextDialog = restored.appended[0];
+    assert.equal(nextDialog.querySelector('[data-code-block]').checked, true);
+    assert.equal(nextDialog.querySelector('#relay-prompt').value, withInstruction);
+    nextDialog.querySelector('#relay-answer').value = '下一轮';
+    nextDialog.querySelector('[data-save]').onclick();
+    assert.equal(await next, '下一轮');
+});

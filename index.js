@@ -3,6 +3,7 @@
 const endpoint = 'https://manual-relay.invalid/v1';
 const prefix = '/api/backends/chat-completions/';
 const model = 'manual-relay';
+const codeBlockInstruction = '把整条回复放进纯文本代码块里输出';
 const context = () => window.SillyTavern.getContext();
 let pending = null;
 
@@ -147,6 +148,7 @@ function askForReply(messages, character, signal) {
         <div class="relay-row">
             <label for="relay-prompt">提示词</label>
             <div class="relay-copy-controls">
+                <label class="relay-format-option"><input type="checkbox" data-code-block><span>回复用纯文本代码块</span></label>
                 <span class="relay-prompt-stats" data-prompt-stats aria-live="polite"></span>
                 <button class="menu_button" type="button" data-copy autofocus>复制</button>
             </div>
@@ -171,10 +173,18 @@ function askForReply(messages, character, signal) {
     const reply = dialog.querySelector('#relay-answer');
     const save = dialog.querySelector('[data-save]');
     const status = dialog.querySelector('[role="status"]');
-    prompt.value = JSON.stringify(messages, null, 2);
+    const originalPrompt = JSON.stringify(messages, null, 2);
+    const formatOption = dialog.querySelector('[data-code-block]');
+    formatOption.checked = ctx.extensionSettings.manualRelay?.codeBlockReply === true;
 
     return new Promise((resolve, reject) => {
         let stopCounting = () => {};
+        function refreshPrompt() {
+            stopCounting();
+            prompt.value = formatOption.checked ? originalPrompt + '\n\n' + codeBlockInstruction : originalPrompt;
+            status.textContent = '';
+            stopCounting = startPromptCounter(dialog, prompt.value, ctx);
+        }
         const onAbort = () => finish();
         const onChatChange = () => { if (chatIdentity() !== chat) finish(); };
         function finish(value) {
@@ -199,6 +209,12 @@ function askForReply(messages, character, signal) {
         dialog.addEventListener('close', onAbort);
         dialog.querySelector('[data-cancel]').onclick = cancel;
         dialog.querySelector('[data-copy]').onclick = () => copyPrompt(prompt, status);
+        formatOption.onchange = () => {
+            const prefs = ctx.extensionSettings.manualRelay ??= {};
+            prefs.codeBlockReply = formatOption.checked;
+            ctx.saveSettingsDebounced();
+            refreshPrompt();
+        };
         reply.oninput = () => { save.disabled = !reply.value.trim(); };
         save.onclick = () => {
             if (chatIdentity() !== chat || signal?.aborted) return finish();
@@ -207,7 +223,7 @@ function askForReply(messages, character, signal) {
         document.body.append(dialog);
         try {
             dialog.showModal();
-            stopCounting = startPromptCounter(dialog, prompt.value, ctx);
+            refreshPrompt();
         } catch { finish(); }
     });
 }
