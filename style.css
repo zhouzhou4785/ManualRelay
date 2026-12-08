@@ -36,3 +36,7 @@
 .st-manual-relay button { width: auto; margin: 0; padding: .4rem .7rem; font: inherit; }
 .st-manual-relay button:disabled { opacity: .5; cursor: default; }
 .st-manual-relay [role="status"] { min-height: 1.4em; font-size: .9em; }
+.st-manual-relay [data-park][hidden] { display: none; }
+.st-manual-relay [data-park] { margin-inline-end: auto; }
+#manual-relay-waiting { display: flex; gap: .4rem; overflow-x: auto; padding: .2rem; }
+#manual-relay-waiting button { flex: 0 0 auto; width: auto; max-width: 90%; min-height: 2.25rem; padding: .3rem .65rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin: 0; }

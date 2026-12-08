@@ -150,6 +150,44 @@ test('confirming a pasted reply applies saved options to normal and streaming re
 });
 
 const settle = () => new Promise(resolve => setImmediate(resolve));
+
+test('a parked turn releases generation and resumes only on its own user message', async () => {
+    const host = createHost();
+    host.env.DOMException = DOMException;
+    host.env.document.body.dataset = {};
+    const anchor = { is_user: true, mes: '原问题' };
+    const messages = [{ role: 'user', content: anchor.mes }];
+    host.ctx.chat = [anchor];
+    host.ctx.saveChat = async () => {};
+    host.ctx.addOneMessage = () => {};
+    host.ctx.eventSource.emit = async () => {};
+    let stops = 0;
+    host.ctx.stopGeneration = () => { stops++; };
+    const turn = host.env.askForReply(messages, '角色甲', new AbortController().signal, anchor);
+    const first = host.appended[0];
+    first.querySelector('#relay-answer').value = '半句';
+    const parked = assert.rejects(turn, { name: 'AbortError' });
+    await first.querySelector('[data-park]').onclick();
+    await parked;
+    assert.equal(stops, 1);
+    const restored = JSON.parse(JSON.stringify(anchor));
+    host.ctx.chat = [{ is_user: true, mes: '其他聊天' }];
+    await host.env.resumeTurn(restored);
+    assert.equal(host.appended.length, 1);
+    host.ctx.chat = [restored];
+    const saving = host.env.resumeTurn(restored);
+    const reopened = host.appended[1];
+    assert.equal(reopened.querySelector('#relay-answer').value, '半句');
+    assert.equal(reopened.querySelector('#relay-prompt').value, JSON.stringify(messages, null, 2));
+    reopened.querySelector('#relay-answer').value = '完整回复';
+    reopened.querySelector('[data-save]').onclick();
+    await saving;
+    assert.equal(host.ctx.chat[1].mes, '完整回复');
+    assert.equal(host.ctx.chat[1].name, '角色甲');
+    assert.equal(restored.extra.manualRelayDraft, undefined);
+    await host.env.resumeTurn(restored);
+    assert.equal(host.ctx.chat.length, 2);
+});
 const tokenResponse = count => Response.json({ count, ids: Array.from({ length: count }, (_, i) => i) });
 
 test('each reference uses its own local tokenizer without changing the connection', async () => {

@@ -133,7 +133,72 @@ async function copyPrompt(field, status) {
     }
 }
 
-function askForReply(messages, character, signal) {
+// Store a parked turn on its own user message. The host persists it with this
+// chat, so chat switches, renamed chats and page reloads preserve its owner.
+function renderWaitingTurns() {
+    const form = document.getElementById('send_form');
+    if (!form) return;
+    let bar = document.getElementById('manual-relay-waiting');
+    const chat = context().chat;
+    const waiting = chat.filter(message => message.is_user && message.extra?.manualRelayDraft);
+    if (!waiting.length) { bar?.remove(); return; }
+    if (!bar) {
+        bar = document.createElement('div');
+        bar.id = 'manual-relay-waiting';
+        form.before(bar);
+    }
+    bar.replaceChildren();
+    for (const message of waiting) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'menu_button';
+        button.textContent = '待回填 #' + chat.indexOf(message) + ' · ' + message.mes.trim().slice(0, 24);
+        button.onclick = () => resumeTurn(message);
+        bar.append(button);
+    }
+}
+
+async function resumeTurn(anchor) {
+    const ctx = context();
+    const chat = chatIdentity();
+    const draft = anchor.extra?.manualRelayDraft;
+    if (pending || !draft || !ctx.chat.includes(anchor) || document.body.dataset.generating) return;
+    try {
+        const text = await askForReply(draft.messages, draft.character, undefined, anchor);
+        const index = ctx.chat.indexOf(anchor);
+        if (index < 0 || chat !== chatIdentity() || anchor.extra.manualRelayDraft !== draft) return;
+        const date = new Date().toISOString();
+        const extra = { api: 'manual', model, gen_id: Date.now() };
+        const answer = {
+            name: draft.character, is_user: false, is_system: false, mes: text, send_date: date, extra,
+            swipe_id: 0, swipes: [text], swipe_info: [{ send_date: date, extra: { ...extra } }],
+        };
+        const at = index + 1;
+        ctx.chat.splice(at, 0, answer);
+        delete anchor.extra.manualRelayDraft;
+        renderWaitingTurns();
+        await ctx.saveChat();
+        if (chat !== chatIdentity() || ctx.chat[at] !== answer) return;
+        await ctx.eventSource.emit(ctx.eventTypes.MESSAGE_RECEIVED, at, 'normal');
+        if (chat !== chatIdentity() || ctx.chat[at] !== answer) return;
+        if (at === ctx.chat.length - 1) {
+            ctx.addOneMessage(answer);
+        } else {
+            const core = await import('../../../../script.js');
+            if (chat !== chatIdentity() || ctx.chat[at] !== answer) return;
+            const first = core.getFirstDisplayedMessageId();
+            await core.redisplayChat({ startIndex: Number.isFinite(first) ? Math.max(first, at) : 0, fade: false });
+        }
+        if (chat === chatIdentity()) {
+            await ctx.eventSource.emit(ctx.eventTypes.CHARACTER_MESSAGE_RENDERED, at, 'normal');
+            if (chat === chatIdentity()) await ctx.saveChat();
+        }
+    } catch (error) {
+        if (error.name !== 'AbortError') window.toastr?.error(error.message);
+    }
+}
+
+function askForReply(messages, character, signal, anchor = null) {
     if (signal?.aborted) throw abortError();
     if (pending) throw new Error('请先完成当前的手动转发。');
 
@@ -167,6 +232,7 @@ function askForReply(messages, character, signal) {
         <textarea id="relay-answer" class="text_pole" rows="6"></textarea>
         <div role="status" aria-live="polite"></div>
         <div class="relay-actions">
+            <button class="menu_button" type="button" data-park hidden>收起</button>
             <button class="menu_button" type="button" data-cancel>取消</button>
             <button class="menu_button" type="button" data-save disabled>确定</button>
         </div>`;
@@ -176,9 +242,17 @@ function askForReply(messages, character, signal) {
     const reply = dialog.querySelector('#relay-answer');
     const save = dialog.querySelector('[data-save]');
     const status = dialog.querySelector('[role="status"]');
+    const previousDraft = anchor?.extra?.manualRelayDraft;
+    const park = dialog.querySelector('[data-park]');
+    park.hidden = !anchor;
+    if (previousDraft) {
+        reply.value = previousDraft.reply;
+        save.disabled = !reply.value.trim();
+        dialog.querySelector('[data-cancel]').textContent = '放弃本轮';
+    }
     const originalPrompt = JSON.stringify(messages, null, 2);
     const formatOption = dialog.querySelector('[data-code-block]');
-    formatOption.checked = ctx.extensionSettings.manualRelay?.codeBlockReply === true;
+    formatOption.checked = previousDraft?.codeBlockReply ?? (ctx.extensionSettings.manualRelay?.codeBlockReply === true);
     const saveOnPaste = dialog.querySelector('[data-save-on-paste]');
     saveOnPaste.checked = ctx.extensionSettings.manualRelay?.saveOnPaste === true;
 
@@ -203,16 +277,40 @@ function askForReply(messages, character, signal) {
             if (value === undefined) reject(abortError());
             else resolve(value);
         }
-        function cancel() {
+        function dismiss() {
             finish();
-            if (chatIdentity() === chat) ctx.stopGeneration?.();
+            if (signal && chatIdentity() === chat) ctx.stopGeneration?.();
+        }
+        function cancel() {
+            if (previousDraft && chatIdentity() === chat && ctx.chat.includes(anchor)) {
+                delete anchor.extra.manualRelayDraft;
+                renderWaitingTurns();
+                void ctx.saveChat();
+            }
+            dismiss();
         }
         pending = onAbort;
         ctx.eventSource.on(ctx.eventTypes.CHAT_CHANGED, onChatChange);
         signal?.addEventListener('abort', onAbort, { once: true });
-        dialog.addEventListener('cancel', event => { event.preventDefault(); cancel(); });
+        dialog.addEventListener('cancel', event => { event.preventDefault(); if (previousDraft) park.click(); else cancel(); });
         dialog.addEventListener('close', onAbort);
         dialog.querySelector('[data-cancel]').onclick = cancel;
+        park.onclick = async () => {
+            if (!anchor || pending !== onAbort || chat !== chatIdentity() || !ctx.chat.includes(anchor)) return;
+            dialog.inert = true;
+            anchor.extra ??= {};
+            anchor.extra.manualRelayDraft = { character, messages, reply: reply.value, codeBlockReply: formatOption.checked };
+            try {
+                await ctx.saveChat();
+                if (pending === onAbort) dismiss();
+                renderWaitingTurns();
+            } catch {
+                if (previousDraft) anchor.extra.manualRelayDraft = previousDraft;
+                else delete anchor.extra.manualRelayDraft;
+                dialog.inert = false;
+                status.textContent = '暂存失败，请重试。';
+            }
+        };
         dialog.querySelector('[data-copy]').onclick = () => copyPrompt(prompt, status);
         formatOption.onchange = () => {
             const prefs = ctx.extensionSettings.manualRelay ??= {};
@@ -280,7 +378,11 @@ async function relayFetch(input, init) {
     if (data.type === 'quiet') {
         throw new Error('手动连接只处理聊天，请从角色聊天框发送消息。');
     }
-    const reply = await askForReply(data.messages, data.char_name, init?.signal ?? request?.signal);
+    const ctx = context();
+    const last = ctx.chat?.at(-1);
+    const anchor = (data.type ?? 'normal') === 'normal' && !ctx.groupId && last?.is_user &&
+        !last.extra?.manualRelayDraft ? last : null;
+    const reply = await askForReply(data.messages, data.char_name, init?.signal ?? request?.signal, anchor);
     return completion(reply, data.stream);
 }
 
@@ -389,6 +491,10 @@ export async function restoreConnection() {
 
 const host = context();
 host.eventSource.on(host.eventTypes.APP_READY, initializeMode);
+for (const event of [host.eventTypes.APP_READY, host.eventTypes.CHAT_CHANGED,
+    host.eventTypes.MESSAGE_DELETED, host.eventTypes.MESSAGE_UPDATED]) {
+    host.eventSource.on(event, renderWaitingTurns);
+}
 
 // Presets can select another provider. Keep normal chat on the local transport
 // while the manual switch is on, including after a linked preset is loaded.
