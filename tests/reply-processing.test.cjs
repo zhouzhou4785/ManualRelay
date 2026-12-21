@@ -183,7 +183,7 @@ test('a parked turn releases generation and resumes only on its own user message
     const saving = host.env.resumeTurn(restored);
     const reopened = host.appended[1];
     assert.equal(reopened.querySelector('#relay-answer').value, '半句');
-    assert.equal(reopened.querySelector('#relay-prompt').value, JSON.stringify(messages, null, 2));
+    assert.equal(reopened.querySelector('#relay-prompt').value, '[user]\n原问题');
     reopened.querySelector('#relay-answer').value = '完整回复';
     reopened.querySelector('[data-save]').onclick();
     await saving;
@@ -322,7 +322,7 @@ test('timeout aborts counting and keeps characters with an unavailable message',
     stop();
 });
 
-test('counting exact copied JSON does not block copying or submitting, and closes with the dialog', async () => {
+test('counting the exact copied text does not block copying or submitting, and closes with the dialog', async () => {
     const host = createHost(undefined, (_url, init) => new Promise((_, reject) => {
         init.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
     }));
@@ -332,7 +332,7 @@ test('counting exact copied JSON does not block copying or submitting, and close
     const pending = host.env.askForReply(messages);
     const dialog = host.appended[0];
     await dialog.querySelector('[data-copy]').onclick();
-    assert.equal(copied, JSON.stringify(messages, null, 2));
+    assert.equal(copied, '[user · 角色]\n你好\n😀');
     assert.equal(JSON.parse(host.requests[0].init.body).text, copied);
     assert.equal(dialog.querySelector('[role="status"]').textContent, '已复制');
     dialog.querySelector('#relay-answer').value = '回复';
@@ -342,9 +342,83 @@ test('counting exact copied JSON does not block copying or submitting, and close
     await settle();
 });
 
+test('status JSON stays verbatim through two copies with role, name and content parts', async () => {
+    const host = createHost();
+    let copied;
+    host.env.navigator = { clipboard: { async writeText(text) { copied = text; } } };
+    const state = '<status>\n{\n  "好感度": 70,\n  "台词": "她说：\\"好\\"",\n  "地址": "https://example.org/"\n}\n</status>';
+    const messages = [
+        { role: 'system', content: '规则\n' + state },
+        { role: 'user', name: '阿宁', content: [{ type: 'text', text: '继续' }] },
+    ];
+    const first = '[system]\n规则\n' + state + '\n\n[user · 阿宁]\n继续';
+    for (const expected of [first, first + '\n\n[assistant]\n' + state]) {
+        const pending = host.env.askForReply(messages);
+        const dialog = host.appended.at(-1);
+        await dialog.querySelector('[data-copy]').onclick();
+        assert.equal(copied, expected);
+        assert.equal(dialog.querySelector('[data-repair-history]').hidden, true);
+        const field = dialog.querySelector('#relay-answer');
+        field.value = state;
+        field.oninput();
+        assert.equal(dialog.querySelector('[data-repair-reply]').hidden, true);
+        dialog.querySelector('[data-save]').onclick();
+        const saved = await pending;
+        assert.equal(saved, state);
+        messages.push({ role: 'assistant', content: saved });
+    }
+});
+
+test('repair is optional, reversible and confined to invalid JSON in assistant text', async () => {
+    const host = createHost();
+    const bad = '<status>\n[{\\"op\\":\\"replace\\",\\"path\\":\\"/好感度\\",\\"value\\":71}]\n</status>';
+    const good = '<status>\n[{"op":"replace","path":"/好感度","value":71}]\n</status>';
+    const messages = [{ role: 'system', content: bad }, { role: 'assistant', content: bad }];
+    const turn = host.env.askForReply(messages);
+    const dialog = host.appended[0];
+    const history = dialog.querySelector('[data-repair-history]');
+    const prompt = dialog.querySelector('#relay-prompt');
+    assert.equal(history.hidden, false);
+    const before = prompt.value;
+    history.onclick();
+    assert.equal(prompt.value, '[system]\n' + bad + '\n\n[assistant]\n' + good);
+    assert.equal(JSON.parse(host.requests.at(-1).init.body).text, prompt.value);
+    assert.equal(messages[1].content, bad);
+    history.onclick();
+    assert.equal(prompt.value, before);
+
+    const reply = dialog.querySelector('#relay-answer');
+    const fix = dialog.querySelector('[data-repair-reply]');
+    const prose = '正文 \\"引号\\"、换行符 \\n 和路径 C:\\temp\\a\n';
+    reply.value = prose + bad;
+    reply.oninput();
+    assert.equal(fix.hidden, false);
+    fix.onclick();
+    assert.equal(reply.value, prose + good);
+    fix.onclick();
+    assert.equal(reply.value, prose + bad);
+    fix.onclick();
+    dialog.querySelector('[data-save]').onclick();
+    assert.equal(await turn, prose + good);
+});
+
+test('quote repair leaves unrelated escapes, valid JSON and incomplete blocks alone', () => {
+    const repair = sandbox.repairStatusQuotes;
+    for (const text of [
+        '她说 \\"好\\"。<div class=\\"x\\"></div>',
+        '{"台词":"她说：\\"好\\"","url":"https://example.org/","换行":"\\n"}',
+        '{"备注":"} {\\"状态\\":1} {"}',
+        '{\\"缺失值\\": }',
+        '{\\"未写完\\": 1',
+    ]) assert.equal(repair(text), text);
+    assert.equal(repair('{/"心情/": /"晴/"}'), '{"心情": "晴"}');
+    assert.equal(repair('{\\"备注\\":\\"左括号 [\\"}'), '{"备注":"左括号 ["}');
+    assert.equal(repair('{\\"A\\":1}\n{\\"B\\":2}'), '{"A":1}\n{"B":2}');
+});
+
 test('code block preference adds one final line to preview, clipboard and token input', async () => {
     const messages = [{ role: 'user', content: '原文\n第二行' }];
-    const original = JSON.stringify(messages, null, 2);
+    const original = '[user]\n原文\n第二行';
     const withInstruction = original + '\n\n把整条回复放进纯文本代码块里输出';
     const host = createHost();
     const pending = host.env.askForReply(messages);

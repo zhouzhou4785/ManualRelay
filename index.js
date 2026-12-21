@@ -120,6 +120,73 @@ function abortError() {
     return new DOMException('手动转发已结束', 'AbortError');
 }
 
+function isValidJson(text) {
+    try {
+        JSON.parse(text);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+// Look for paired, escaped delimiters on JSON keys and string values.
+// Keep existing JSON strings intact, including quotes and slashes inside them.
+function repairJsonBlock(block) {
+    if (!/[\\/]"/.test(block) || isValidJson(block)) return block;
+    const fixed = block.replace(/([{\[,:]\s*)(\\+|\/)"([^"\r\n]*?)\2"(?=\s*[:,}\]])/g, '$1"$3"');
+    return fixed !== block && isValidJson(fixed) ? fixed : block;
+}
+
+function repairStatusQuotes(text) {
+    if (!/[\\/]"/.test(text)) return text;
+    let start = 0;
+    let depth = 0;
+    let copied = 0;
+    let output = '';
+    // Skip quoted strings before counting brackets. Even a valid status value
+    // can contain literal braces or an example of escaped JSON.
+    const tokens = /"(?:[^"\\\r\n]|\\.)*"|(\\+|\/)"[^"\r\n]*?\1"(?=\s*[:,}\]])|[{}\[\]]/g;
+    for (const match of text.matchAll(tokens)) {
+        if (match[0].length !== 1) continue;
+        if (match[0] === '{' || match[0] === '[') {
+            if (depth === 0) start = match.index;
+            depth++;
+        } else if (depth > 0) {
+            depth--;
+            if (depth !== 0) continue;
+            const end = match.index + 1;
+            output += text.slice(copied, start) + repairJsonBlock(text.slice(start, end));
+            copied = end;
+        }
+    }
+    return output + text.slice(copied);
+}
+
+function formatPrompt(messages, repairHistory = false) {
+    return messages.map(message => {
+        if (typeof message === 'string') return message;
+        if (!message || typeof message !== 'object') return JSON.stringify(message);
+        const { role, name, content, ...metadata } = message;
+        const heading = name ? '[' + role + ' · ' + name + ']' : '[' + role + ']';
+        const lines = [heading];
+        // Keep structured fields (e.g. tool calls) distinct from the message body.
+        for (const [key, value] of Object.entries(metadata)) {
+            lines.push('[' + key + ']', typeof value === 'string' ? value : JSON.stringify(value));
+        }
+        const parts = Array.isArray(content) ? content : [content];
+        for (const part of parts) {
+            if (part == null) continue;
+            if (typeof part === 'string' || typeof part.text === 'string') {
+                const text = typeof part === 'string' ? part : part.text;
+                lines.push(repairHistory && role === 'assistant' ? repairStatusQuotes(text) : text);
+            } else {
+                lines.push(JSON.stringify(part));
+            }
+        }
+        return lines.join('\n');
+    }).join('\n\n');
+}
+
 async function copyPrompt(field, status) {
     try {
         await navigator.clipboard.writeText(field.value);
@@ -219,6 +286,7 @@ function askForReply(messages, character, signal, anchor = null) {
             <label for="relay-prompt">提示词</label>
             <div class="relay-copy-controls">
                 <label class="relay-format-option"><input type="checkbox" data-code-block><span>回复用纯文本代码块</span></label>
+                <button class="menu_button" type="button" data-repair-history hidden>修正历史引号</button>
                 <span class="relay-prompt-stats" data-prompt-stats aria-live="polite"></span>
                 <button class="menu_button" type="button" data-copy autofocus>复制</button>
             </div>
@@ -238,6 +306,7 @@ function askForReply(messages, character, signal, anchor = null) {
             </div>
         </div>
         <textarea id="relay-answer" class="text_pole" rows="6"></textarea>
+        <button class="menu_button" type="button" data-repair-reply hidden>修正引号</button>
         <div role="status" aria-live="polite"></div>
         <div class="relay-actions">
             <button class="menu_button" type="button" data-park hidden>收起</button>
@@ -255,10 +324,34 @@ function askForReply(messages, character, signal, anchor = null) {
     park.hidden = !anchor;
     if (previousDraft) {
         reply.value = previousDraft.reply;
-        save.disabled = !reply.value.trim();
         dialog.querySelector('[data-cancel]').textContent = '放弃本轮';
     }
-    const originalPrompt = JSON.stringify(messages, null, 2);
+    const originalPrompt = formatPrompt(messages);
+    const historyButton = dialog.querySelector('[data-repair-history]');
+    const correctedPrompt = originalPrompt.includes('\\"') || originalPrompt.includes('/"')
+        ? formatPrompt(messages, true) : originalPrompt;
+    historyButton.hidden = originalPrompt === correctedPrompt;
+    let repairHistory = previousDraft?.repairHistory === true;
+    const replyButton = dialog.querySelector('[data-repair-reply]');
+    let originalReply = null;
+    function updateReply() {
+        originalReply = null;
+        replyButton.textContent = '修正引号';
+        replyButton.hidden = repairStatusQuotes(reply.value) === reply.value;
+        save.disabled = !reply.value.trim();
+    }
+    updateReply();
+    reply.oninput = updateReply;
+    replyButton.onclick = () => {
+        if (originalReply !== null) {
+            reply.value = originalReply;
+            updateReply();
+            return;
+        }
+        originalReply = reply.value;
+        reply.value = repairStatusQuotes(originalReply);
+        replyButton.textContent = '撤销修正';
+    };
     const formatOption = dialog.querySelector('[data-code-block]');
     formatOption.checked = previousDraft?.codeBlockReply ?? (ctx.extensionSettings.manualRelay?.codeBlockReply === true);
     const doubleNewlines = dialog.querySelector('[data-double-newlines]');
@@ -280,7 +373,9 @@ function askForReply(messages, character, signal, anchor = null) {
         let stopCounting = () => {};
         function refreshPrompt() {
             stopCounting();
-            prompt.value = formatOption.checked ? originalPrompt + '\n\n' + codeBlockInstruction : originalPrompt;
+            const text = repairHistory ? correctedPrompt : originalPrompt;
+            historyButton.textContent = repairHistory ? '撤销历史修正' : '修正历史引号';
+            prompt.value = formatOption.checked ? text + '\n\n' + codeBlockInstruction : text;
             status.textContent = '';
             stopCounting = startPromptCounter(dialog, prompt.value, ctx);
         }
@@ -319,7 +414,7 @@ function askForReply(messages, character, signal, anchor = null) {
             if (!anchor || pending !== onAbort || chat !== chatIdentity() || !ctx.chat.includes(anchor)) return;
             dialog.inert = true;
             anchor.extra ??= {};
-            anchor.extra.manualRelayDraft = { character, messages, reply: reply.value, codeBlockReply: formatOption.checked, ...replyOptions() };
+            anchor.extra.manualRelayDraft = { character, messages, reply: reply.value, codeBlockReply: formatOption.checked, repairHistory, ...replyOptions() };
             try {
                 await ctx.saveChat();
                 if (pending === onAbort) dismiss();
@@ -332,6 +427,10 @@ function askForReply(messages, character, signal, anchor = null) {
             }
         };
         dialog.querySelector('[data-copy]').onclick = () => copyPrompt(prompt, status);
+        historyButton.onclick = () => {
+            repairHistory = !repairHistory;
+            refreshPrompt();
+        };
         formatOption.onchange = () => {
             const prefs = ctx.extensionSettings.manualRelay ??= {};
             prefs.codeBlockReply = formatOption.checked;
@@ -342,7 +441,6 @@ function askForReply(messages, character, signal, anchor = null) {
             if (chatIdentity() !== chat || signal?.aborted) return finish();
             if (reply.value.trim()) finish(processReply(reply.value, replyOptions()));
         };
-        reply.oninput = () => { save.disabled = !reply.value.trim(); };
         document.body.append(dialog);
         try {
             dialog.showModal();

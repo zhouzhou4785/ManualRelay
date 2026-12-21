@@ -31,7 +31,7 @@
 .st-manual-relay button { width: auto; margin: 0; padding: .4rem .7rem; font: inherit; }
 .st-manual-relay button:disabled { opacity: .5; cursor: default; }
 .st-manual-relay [role="status"] { min-height: 1.4em; font-size: .9em; }
-.st-manual-relay [data-park][hidden] { display: none; }
+.st-manual-relay button[hidden] { display: none; }
 .st-manual-relay [data-park] { margin-inline-end: auto; }
 #manual-relay-waiting {
     display: flex;
