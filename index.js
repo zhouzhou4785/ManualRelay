@@ -1,8 +1,12 @@
+import { preparePrompt, processReply, repairStatusQuotes } from './relay-text.js';
+import * as core from '../../../../script.js';
+
 // SillyTavern's Custom source POSTs the assembled messages to its own backend.
 // Answer just that transport, and only when the request selects our reserved URL.
 const endpoint = 'https://manual-relay.invalid/v1';
 const prefix = '/api/backends/chat-completions/';
 const model = 'manual-relay';
+const manualConnection = { api: 'openai', source: 'custom', url: endpoint, model };
 const codeBlockInstruction = '把整条回复放进纯文本代码块里输出';
 const context = () => window.SillyTavern.getContext();
 let pending = null;
@@ -41,8 +45,8 @@ function startPromptCounter(dialog, text, ctx) {
         ctx.extensionSettings.manualRelay.tokenProfile = select.value;
         ctx.saveSettingsDebounced();
     }
-    const characters = Array.from(text).length.toLocaleString('zh-CN');
-    stats.title = `完整复制文本共 ${characters} 字符；所有选项均为 token 估算，不含目标网页的其他上下文。`;
+    const characters = text.length - (text.match(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g)?.length ?? 0);
+    stats.title = `共 ${characters.toLocaleString('zh-CN')} 字符，按所选模型估算 token`;
     let active = null;
     function cancelActive() {
         const request = active;
@@ -81,110 +85,32 @@ function startPromptCounter(dialog, text, ctx) {
     };
 }
 
-export function processReply(text, prefs = {}) {
-    if (prefs.doubleNewlines) {
-        // Keep existing blank lines and line endings, including whitespace-only lines.
-        // Fenced code is not prose: preserve its internal formatting.
-        const parts = text.split(/(\r\n|\n|\r)/);
-        let fence = null;
-        for (let i = 0; i < parts.length; i += 2) {
-            const marker = parts[i].match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
-            const insideFence = fence !== null;
-            if (marker) {
-                if (!fence && (marker[1][0] !== '`' || !marker[2].includes('`'))) {
-                    fence = marker[1];
-                } else if (fence && marker[1][0] === fence[0] &&
-                    marker[1].length >= fence.length && !marker[2].trim()) {
-                    fence = null;
-                }
-            }
-            if (i > 0 && !insideFence && parts[i - 2].trim() && parts[i].trim()) {
-                parts[i - 1] += parts[i - 1];
-            }
-        }
-        text = parts.join('');
-    }
-    if (prefs.ensureStatusPlaceholder && text.trim() && !/<StatusPlaceHolderImpl\s*\/>\s*$/.test(text)) {
-        const newline = text.match(/\r\n|\n|\r/)?.[0] ?? '\n';
-        text = text.trimEnd() + newline + newline + '<StatusPlaceHolderImpl/>';
-    }
-    return text;
-}
-
 function chatIdentity() {
     const ctx = context();
     return JSON.stringify([ctx.groupId, ctx.characterId, ctx.getCurrentChatId()]);
 }
 
+// The host may collapse newlines or trim the final marker after handoff.
+// Run the selected formatting on the resulting text before other listeners see it.
+function finishNativeReply(index, type) {
+    if (type !== 'normal') return;
+    const ctx = context();
+    const message = ctx.chat[index];
+    if (message?.extra?.api !== 'custom' || message.extra.model !== model) return;
+    const prefs = ctx.extensionSettings.manualRelay;
+    const settings = ctx.powerUserSettings;
+    if (!prefs?.enabled || !(settings.collapse_newlines || settings.trim_sentences)) return;
+    const text = processReply(message.mes, prefs);
+    if (text === message.mes) return;
+    message.mes = text;
+    if (message.swipes) {
+        core.syncMesToSwipe(index);
+        ctx.updateMessageBlock(index, message);
+    }
+}
+
 function abortError() {
     return new DOMException('手动转发已结束', 'AbortError');
-}
-
-function isValidJson(text) {
-    try {
-        JSON.parse(text);
-        return true;
-    } catch {
-        return false;
-    }
-}
-
-// Look for paired, escaped delimiters on JSON keys and string values.
-// Keep existing JSON strings intact, including quotes and slashes inside them.
-function repairJsonBlock(block) {
-    if (!/[\\/]"/.test(block) || isValidJson(block)) return block;
-    const fixed = block.replace(/([{\[,:]\s*)(\\+|\/)"([^"\r\n]*?)\2"(?=\s*[:,}\]])/g, '$1"$3"');
-    return fixed !== block && isValidJson(fixed) ? fixed : block;
-}
-
-function repairStatusQuotes(text) {
-    if (!/[\\/]"/.test(text)) return text;
-    let start = 0;
-    let depth = 0;
-    let copied = 0;
-    let output = '';
-    // Skip quoted strings before counting brackets. Even a valid status value
-    // can contain literal braces or an example of escaped JSON.
-    const tokens = /"(?:[^"\\\r\n]|\\.)*"|(\\+|\/)"[^"\r\n]*?\1"(?=\s*[:,}\]])|[{}\[\]]/g;
-    for (const match of text.matchAll(tokens)) {
-        if (match[0].length !== 1) continue;
-        if (match[0] === '{' || match[0] === '[') {
-            if (depth === 0) start = match.index;
-            depth++;
-        } else if (depth > 0) {
-            depth--;
-            if (depth !== 0) continue;
-            const end = match.index + 1;
-            output += text.slice(copied, start) + repairJsonBlock(text.slice(start, end));
-            copied = end;
-        }
-    }
-    return output + text.slice(copied);
-}
-
-function formatPrompt(messages, repairHistory = false) {
-    return messages.map(message => {
-        if (typeof message === 'string') return message;
-        if (!message || typeof message !== 'object') return JSON.stringify(message);
-        const { role, name, content, ...metadata } = message;
-        const heading = name ? '[' + role + ' · ' + name + ']' : '[' + role + ']';
-        const lines = [heading];
-        // Keep structured fields (e.g. tool calls) distinct from the message body.
-        for (const [key, value] of Object.entries(metadata)) {
-            lines.push('[' + key + ']', typeof value === 'string' ? value : JSON.stringify(value));
-        }
-        const parts = Array.isArray(content) ? content : [content];
-        for (const part of parts) {
-            if (part == null) continue;
-            if (typeof part === 'string' || typeof part.text === 'string') {
-                const text = typeof part === 'string' ? part : part.text;
-                lines.push(repairHistory && role === 'assistant' ? repairStatusQuotes(text) : text);
-            } else {
-                lines.push(JSON.stringify(part));
-            }
-        }
-        return lines.join('\n');
-    }).join('\n\n');
 }
 
 async function copyPrompt(field, status) {
@@ -200,74 +126,239 @@ async function copyPrompt(field, status) {
     }
 }
 
-// Store a parked turn on its own user message. The host persists it with this
-// chat, so chat switches, renamed chats and page reloads preserve its owner.
+// Keep the floor index while scanning. A new reply may shift every later button.
 function renderWaitingTurns() {
     const form = document.getElementById('send_form');
     if (!form) return;
     let bar = document.getElementById('manual-relay-waiting');
-    const chat = context().chat;
-    const waiting = chat.filter(message => message.is_user && message.extra?.manualRelayDraft);
-    if (!waiting.length) { bar?.remove(); return; }
+    const waiting = [];
+    context().chat.forEach((message, index) => {
+        if (!message.is_user || !message.extra?.manualRelayDraft) return;
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.innerHTML = '<i class="fa-solid fa-reply" aria-hidden="true"></i><span></span>';
+        const excerpt = message.mes.trim().slice(0, 24);
+        button.lastElementChild.textContent = '待回填 #' + index + (excerpt ? ' · ' + excerpt : '');
+        button.onclick = () => resumeTurn(message);
+        waiting.push(button);
+    });
+    if (!waiting.length) {
+        bar?.remove();
+        return;
+    }
     if (!bar) {
         bar = document.createElement('div');
         bar.id = 'manual-relay-waiting';
         form.prepend(bar);
     }
-    bar.replaceChildren();
-    for (const message of waiting) {
-        const button = document.createElement('button');
-        button.type = 'button';
-        const icon = document.createElement('i');
-        icon.className = 'fa-solid fa-reply';
-        icon.setAttribute('aria-hidden', 'true');
-        const label = document.createElement('span');
-        const excerpt = message.mes.trim().slice(0, 24);
-        label.textContent = '待回填 #' + chat.indexOf(message) + (excerpt ? ' · ' + excerpt : '');
-        button.append(icon, label);
-        button.onclick = () => resumeTurn(message);
-        bar.append(button);
-    }
+    bar.replaceChildren(...waiting);
 }
 
 async function resumeTurn(anchor) {
-    const ctx = context();
-    const chat = chatIdentity();
     const draft = anchor.extra?.manualRelayDraft;
-    if (pending || !draft || !ctx.chat.includes(anchor) || document.body.dataset.generating) return;
+    if (pending || !draft || !context().chat.includes(anchor) || document.body.dataset.generating) return;
+    if (document.querySelector('#curEditTextarea, .reasoning_edit_textarea')) {
+        window.toastr?.info('请先完成当前楼层的编辑。');
+        return;
+    }
     try {
-        const text = await askForReply(draft.messages, draft.character, undefined, anchor);
-        const index = ctx.chat.indexOf(anchor);
-        if (index < 0 || chat !== chatIdentity() || anchor.extra.manualRelayDraft !== draft) return;
-        const date = new Date().toISOString();
-        const extra = { api: 'manual', model, gen_id: Date.now() };
-        const answer = {
-            name: draft.character, is_user: false, is_system: false, mes: text, send_date: date, extra,
-            swipe_id: 0, swipes: [text], swipe_info: [{ send_date: date, extra: { ...extra } }],
-        };
-        const at = index + 1;
-        ctx.chat.splice(at, 0, answer);
-        delete anchor.extra.manualRelayDraft;
-        renderWaitingTurns();
-        await ctx.saveChat();
-        if (chat !== chatIdentity() || ctx.chat[at] !== answer) return;
-        await ctx.eventSource.emit(ctx.eventTypes.MESSAGE_RECEIVED, at, 'normal');
-        if (chat !== chatIdentity() || ctx.chat[at] !== answer) return;
-        if (at === ctx.chat.length - 1) {
-            ctx.addOneMessage(answer);
-        } else {
-            const core = await import('../../../../script.js');
-            if (chat !== chatIdentity() || ctx.chat[at] !== answer) return;
-            const first = core.getFirstDisplayedMessageId();
-            await core.redisplayChat({ startIndex: Number.isFinite(first) ? Math.max(first, at) : 0, fade: false });
-        }
-        if (chat === chatIdentity()) {
-            await ctx.eventSource.emit(ctx.eventTypes.CHARACTER_MESSAGE_RENDERED, at, 'normal');
-            if (chat === chatIdentity()) await ctx.saveChat();
-        }
+        await askForReply(draft.messages, draft.character, undefined, anchor);
     } catch (error) {
         if (error.name !== 'AbortError') window.toastr?.error(error.message);
     }
+}
+
+function createAnswer(character, text) {
+    const date = new Date().toISOString();
+    const extra = { api: 'manual', model, gen_id: Date.now() };
+    return {
+        name: character, is_user: false, is_system: false, mes: text, send_date: date, extra,
+        swipe_id: 0, swipes: [text], swipe_info: [{ send_date: date, extra: { ...extra } }],
+    };
+}
+
+// The host catches save errors. Confirm its actual save response before releasing
+// the modal, including for discard. A timeout with no request also counts as failure.
+let savingTurn = null;
+async function saveTurn(ctx, anchor, draft, answer) {
+    const at = ctx.chat.indexOf(anchor) + 1;
+    if (!at || savingTurn) throw new Error('聊天已变化');
+    const previous = anchor.extra?.manualRelayDraft;
+    // The host reserves 'at' for this turn before the dialog opens. Prompts
+    // belonging to later floors move with them when this reply is inserted.
+    const shifted = answer && at < ctx.chat.length
+        ? core.itemizedPrompts.filter(prompt => prompt.mesId > at) : [];
+    const attempt = { chat: chatIdentity(), ok: false };
+    savingTurn = attempt;
+    anchor.extra ??= {};
+    if (draft) anchor.extra.manualRelayDraft = draft;
+    else delete anchor.extra.manualRelayDraft;
+    if (answer) ctx.chat.splice(at, 0, answer);
+    for (const prompt of shifted) prompt.mesId++;
+    try {
+        await ctx.saveChat();
+        if (!attempt.ok) throw new Error('未确认保存');
+    } catch (error) {
+        if (previous) anchor.extra.manualRelayDraft = previous;
+        else delete anchor.extra.manualRelayDraft;
+        if (answer && ctx.chat[at] === answer) ctx.chat.splice(at, 1);
+        for (const prompt of shifted) prompt.mesId--;
+        throw error;
+    } finally {
+        savingTurn = null;
+    }
+    return at;
+}
+
+async function showAnswer(ctx, at, answer) {
+    const current = () => context().chat[at] === answer;
+    if (!current()) return;
+    const before = JSON.stringify(answer.extra);
+    await ctx.eventSource.emit(ctx.eventTypes.MESSAGE_RECEIVED, at, 'normal');
+    if (!current()) return;
+    if (at === ctx.chat.length - 1) {
+        ctx.addOneMessage(answer);
+    } else {
+        const first = core.getFirstDisplayedMessageId();
+        const startIndex = Number.isFinite(first) ? Math.max(first, at) : 0;
+        await core.redisplayChat({ startIndex, fade: false });
+    }
+    if (!current()) return;
+    await ctx.eventSource.emit(ctx.eventTypes.CHARACTER_MESSAGE_RENDERED, at, 'normal');
+    // Only an extension editing the new reply needs another host save.
+    if (current() && (answer.mes !== answer.swipes[0] || JSON.stringify(answer.extra) !== before)) {
+        core.syncMesToSwipe(at);
+        await ctx.saveChat();
+    }
+}
+
+function createDialog(character) {
+    const dialog = document.createElement('dialog');
+    dialog.className = 'st-manual-relay';
+    dialog.setAttribute('aria-labelledby', 'relay-title');
+    // User, character and prompt data are assigned exclusively as text or values.
+    dialog.innerHTML = `
+        <header class="relay-heading">
+            <h2 id="relay-title">手动转发</h2>
+            <span class="relay-character"></span>
+            <button type="button" data-park hidden><i class="fa-solid fa-minus" aria-hidden="true"></i>收起</button>
+        </header>
+        <div class="relay-body">
+            <div class="relay-row">
+                <label for="relay-prompt">提示词</label>
+                <span class="relay-counter">
+                    <select id="relay-token-profile" aria-label="计数参考" title="计数参考">
+                        ${tokenProfiles.map(item => `<option value="${item.id}">${item.label}</option>`).join('')}
+                    </select>
+                    <i class="fa-solid fa-chevron-down" aria-hidden="true"></i>
+                </span>
+                <span data-prompt-stats aria-live="polite"></span>
+                <button type="button" data-copy autofocus><i class="fa-regular fa-copy" aria-hidden="true"></i>复制</button>
+            </div>
+            <textarea id="relay-prompt" rows="4" readonly spellcheck="false"></textarea>
+            <div class="relay-options">
+                <label><input type="checkbox" data-code-block>回复用纯文本代码块</label>
+                <button type="button" data-repair-history hidden>修正历史引号</button>
+            </div>
+            <div class="relay-row">
+                <label for="relay-answer">粘贴回复</label>
+                <button type="button" data-repair-reply hidden>修正引号</button>
+            </div>
+            <textarea id="relay-answer" rows="5" spellcheck="false"></textarea>
+            <div class="relay-options">
+                <label><input type="checkbox" data-double-newlines>自动补齐双换行</label>
+                <label><input type="checkbox" data-status-placeholder>补齐文末状态标记</label>
+            </div>
+        </div>
+        <footer class="relay-actions">
+            <span role="status" aria-live="polite"></span>
+            <button type="button" data-cancel>取消</button>
+            <button type="button" data-save disabled>确定</button>
+        </footer>`;
+    dialog.querySelector('.relay-character').textContent = character || '';
+    return dialog;
+}
+
+// Each open turn owns its options. Changing a checkbox updates the default
+// for future turns without changing other parked drafts.
+function bindFields(dialog, ctx, messages, draft) {
+    const snapshot = preparePrompt(messages);
+    const prefs = ctx.extensionSettings.manualRelay ??= {};
+    const prompt = dialog.querySelector('#relay-prompt');
+    const reply = dialog.querySelector('#relay-answer');
+    const save = dialog.querySelector('[data-save]');
+    const status = dialog.querySelector('[role="status"]');
+    const historyButton = dialog.querySelector('[data-repair-history]');
+    const replyButton = dialog.querySelector('[data-repair-reply]');
+    const options = {};
+    const fields = {
+        codeBlockReply: '[data-code-block]',
+        doubleNewlines: '[data-double-newlines]',
+        ensureStatusPlaceholder: '[data-status-placeholder]',
+    };
+    for (const [key, selector] of Object.entries(fields)) {
+        const input = dialog.querySelector(selector);
+        input.checked = draft?.[key] ?? prefs[key] ?? false;
+        options[key] = input.checked;
+        input.onchange = () => {
+            options[key] = input.checked;
+            prefs[key] = input.checked;
+            ctx.saveSettingsDebounced();
+            if (key === 'codeBlockReply') refreshPrompt();
+        };
+    }
+
+    let stopCounting;
+    let repairHistory = !!snapshot.corrected && draft?.repairHistory === true;
+    historyButton.hidden = !snapshot.corrected;
+    function refreshPrompt() {
+        stopCounting?.();
+        const text = repairHistory ? snapshot.corrected : snapshot.original;
+        historyButton.textContent = repairHistory ? '撤销历史修正' : '修正历史引号';
+        prompt.value = options.codeBlockReply ? text + '\n\n' + codeBlockInstruction : text;
+        status.textContent = '';
+        stopCounting = startPromptCounter(dialog, prompt.value, ctx);
+    }
+    historyButton.onclick = () => {
+        repairHistory = !repairHistory;
+        refreshPrompt();
+    };
+    dialog.querySelector('[data-copy]').onclick = () => copyPrompt(prompt, status);
+    refreshPrompt();
+
+    reply.value = draft?.reply ?? '';
+    let originalReply = draft?.originalReply ?? null;
+    let correctedReply = reply.value;
+    function updateReply() {
+        correctedReply = originalReply === null ? repairStatusQuotes(reply.value) : reply.value;
+        replyButton.textContent = originalReply === null ? '修正引号' : '撤销修正';
+        replyButton.hidden = originalReply === null && correctedReply === reply.value;
+        save.disabled = !reply.value.trim();
+    }
+    reply.oninput = () => {
+        originalReply = null;
+        updateReply();
+    };
+    replyButton.onclick = () => {
+        if (originalReply === null) {
+            originalReply = reply.value;
+            reply.value = correctedReply;
+            replyButton.textContent = '撤销修正';
+        } else {
+            reply.value = originalReply;
+            originalReply = null;
+            replyButton.textContent = '修正引号';
+        }
+    };
+    updateReply();
+    return {
+        stop: () => stopCounting(),
+        answer: () => processReply(reply.value, options),
+        draft: () => ({
+            messages: snapshot.messages, reply: reply.value, repairHistory, ...options,
+            ...(originalReply !== null && { originalReply }),
+        }),
+    };
 }
 
 function askForReply(messages, character, signal, anchor = null) {
@@ -276,115 +367,32 @@ function askForReply(messages, character, signal, anchor = null) {
 
     const chat = chatIdentity();
     const ctx = context();
-    const dialog = document.createElement('dialog');
-    dialog.className = 'st-manual-relay';
-    dialog.setAttribute('aria-labelledby', 'relay-title');
-    // User, character and prompt data are assigned exclusively as text or values.
-    dialog.innerHTML = `
-        <h2 id="relay-title">手动转发</h2>
-        <div class="relay-row">
-            <label for="relay-prompt">提示词</label>
-            <div class="relay-copy-controls">
-                <label class="relay-format-option"><input type="checkbox" data-code-block><span>回复用纯文本代码块</span></label>
-                <button class="menu_button" type="button" data-repair-history hidden>修正历史引号</button>
-                <span class="relay-prompt-stats" data-prompt-stats aria-live="polite"></span>
-                <button class="menu_button" type="button" data-copy autofocus>复制</button>
-            </div>
-        </div>
-        <div class="relay-token-controls">
-            <label for="relay-token-profile">计数参考</label>
-            <select id="relay-token-profile" class="text_pole" title="选择自动保存，只影响 token 估算，不切换聊天模型。">
-                ${tokenProfiles.map(item => `<option value="${item.id}">${item.label}</option>`).join('')}
-            </select>
-        </div>
-        <textarea id="relay-prompt" class="text_pole" rows="7" readonly spellcheck="false"></textarea>
-        <div class="relay-row">
-            <label for="relay-answer">粘贴</label>
-            <div class="relay-reply-options">
-                <label class="relay-format-option"><input type="checkbox" data-double-newlines><span>自动补齐双换行</span></label>
-                <label class="relay-format-option"><input type="checkbox" data-status-placeholder><span>补齐文末状态标记</span></label>
-            </div>
-        </div>
-        <textarea id="relay-answer" class="text_pole" rows="6"></textarea>
-        <button class="menu_button" type="button" data-repair-reply hidden>修正引号</button>
-        <div role="status" aria-live="polite"></div>
-        <div class="relay-actions">
-            <button class="menu_button" type="button" data-park hidden>收起</button>
-            <button class="menu_button" type="button" data-cancel>取消</button>
-            <button class="menu_button" type="button" data-save disabled>确定</button>
-        </div>`;
-    const title = dialog.querySelector('h2');
-    if (character) title.textContent += ' · ' + character;
-    const prompt = dialog.querySelector('#relay-prompt');
-    const reply = dialog.querySelector('#relay-answer');
-    const save = dialog.querySelector('[data-save]');
-    const status = dialog.querySelector('[role="status"]');
+    const dialog = createDialog(character);
     const previousDraft = anchor?.extra?.manualRelayDraft;
     const park = dialog.querySelector('[data-park]');
+    const cancel = dialog.querySelector('[data-cancel]');
+    const status = dialog.querySelector('[role="status"]');
     park.hidden = !anchor;
-    if (previousDraft) {
-        reply.value = previousDraft.reply;
-        dialog.querySelector('[data-cancel]').textContent = '放弃本轮';
-    }
-    const originalPrompt = formatPrompt(messages);
-    const historyButton = dialog.querySelector('[data-repair-history]');
-    const correctedPrompt = originalPrompt.includes('\\"') || originalPrompt.includes('/"')
-        ? formatPrompt(messages, true) : originalPrompt;
-    historyButton.hidden = originalPrompt === correctedPrompt;
-    let repairHistory = previousDraft?.repairHistory === true;
-    const replyButton = dialog.querySelector('[data-repair-reply]');
-    let originalReply = null;
-    function updateReply() {
-        originalReply = null;
-        replyButton.textContent = '修正引号';
-        replyButton.hidden = repairStatusQuotes(reply.value) === reply.value;
-        save.disabled = !reply.value.trim();
-    }
-    updateReply();
-    reply.oninput = updateReply;
-    replyButton.onclick = () => {
-        if (originalReply !== null) {
-            reply.value = originalReply;
-            updateReply();
-            return;
-        }
-        originalReply = reply.value;
-        reply.value = repairStatusQuotes(originalReply);
-        replyButton.textContent = '撤销修正';
-    };
-    const formatOption = dialog.querySelector('[data-code-block]');
-    formatOption.checked = previousDraft?.codeBlockReply ?? (ctx.extensionSettings.manualRelay?.codeBlockReply === true);
-    const doubleNewlines = dialog.querySelector('[data-double-newlines]');
-    const statusPlaceholder = dialog.querySelector('[data-status-placeholder]');
-    for (const [input, key] of [[doubleNewlines, 'doubleNewlines'], [statusPlaceholder, 'ensureStatusPlaceholder']]) {
-        input.checked = previousDraft?.[key] ?? ctx.extensionSettings.manualRelay?.[key] ?? false;
-        input.onchange = () => {
-            const prefs = ctx.extensionSettings.manualRelay ??= {};
-            prefs[key] = input.checked;
-            ctx.saveSettingsDebounced();
-        };
-    }
-    const replyOptions = () => ({
-        doubleNewlines: doubleNewlines.checked,
-        ensureStatusPlaceholder: statusPlaceholder.checked,
-    });
+    if (previousDraft) cancel.textContent = '放弃本轮';
+    const fields = bindFields(dialog, ctx, messages, previousDraft);
 
     return new Promise((resolve, reject) => {
-        let stopCounting = () => {};
-        function refreshPrompt() {
-            stopCounting();
-            const text = repairHistory ? correctedPrompt : originalPrompt;
-            historyButton.textContent = repairHistory ? '撤销历史修正' : '修正历史引号';
-            prompt.value = formatOption.checked ? text + '\n\n' + codeBlockInstruction : text;
-            status.textContent = '';
-            stopCounting = startPromptCounter(dialog, prompt.value, ctx);
+        const viewport = window.visualViewport;
+        function fitKeyboard() {
+            const top = viewport.offsetTop;
+            const bottom = Math.max(0, window.innerHeight - viewport.height - top);
+            dialog.style.setProperty('--relay-top', top + 'px');
+            dialog.style.setProperty('--relay-bottom', bottom + 'px');
+            dialog.style.setProperty('--relay-height', Math.floor(viewport.height * .94) + 'px');
         }
         const onAbort = () => finish();
         const onChatChange = () => { if (chatIdentity() !== chat) finish(); };
         function finish(value) {
             if (pending !== onAbort) return;
             pending = null;
-            stopCounting();
+            fields.stop();
+            viewport?.removeEventListener('resize', fitKeyboard);
+            viewport?.removeEventListener('scroll', fitKeyboard);
             signal?.removeEventListener('abort', onAbort);
             ctx.eventSource.removeListener(ctx.eventTypes.CHAT_CHANGED, onChatChange);
             if (dialog.open) dialog.close();
@@ -396,56 +404,63 @@ function askForReply(messages, character, signal, anchor = null) {
             finish();
             if (signal && chatIdentity() === chat) ctx.stopGeneration?.();
         }
-        function cancel() {
-            if (previousDraft && chatIdentity() === chat && ctx.chat.includes(anchor)) {
-                delete anchor.extra.manualRelayDraft;
-                renderWaitingTurns();
-                void ctx.saveChat();
+        async function commitDraft(draft, answer) {
+            if (dialog.inert || pending !== onAbort || chatIdentity() !== chat) return;
+            if (!ctx.chat.includes(anchor) || anchor.extra?.manualRelayDraft !== previousDraft) return finish();
+            dialog.inert = true;
+            status.textContent = '保存中…';
+            let at;
+            try {
+                at = await saveTurn(ctx, anchor, draft, answer);
+            } catch {
+                dialog.inert = false;
+                status.textContent = '保存失败，请检查连接后重试。';
+                return;
             }
-            dismiss();
+            renderWaitingTurns();
+            if (!answer) return dismiss();
+            try {
+                await showAnswer(ctx, at, answer);
+            } catch {
+                window.toastr?.warning('回复已保存，刷新后可查看。');
+            }
+            finish(answer.mes);
+        }
+        function parkTurn() {
+            return commitDraft({ character, ...fields.draft() });
         }
         pending = onAbort;
         ctx.eventSource.on(ctx.eventTypes.CHAT_CHANGED, onChatChange);
         signal?.addEventListener('abort', onAbort, { once: true });
-        dialog.addEventListener('cancel', event => { event.preventDefault(); if (previousDraft) park.click(); else cancel(); });
+        dialog.addEventListener('cancel', event => {
+            event.preventDefault();
+            if (dialog.inert) return;
+            if (previousDraft) parkTurn();
+            else dismiss();
+        });
         dialog.addEventListener('close', onAbort);
-        dialog.querySelector('[data-cancel]').onclick = cancel;
-        park.onclick = async () => {
-            if (!anchor || pending !== onAbort || chat !== chatIdentity() || !ctx.chat.includes(anchor)) return;
-            dialog.inert = true;
-            anchor.extra ??= {};
-            anchor.extra.manualRelayDraft = { character, messages, reply: reply.value, codeBlockReply: formatOption.checked, repairHistory, ...replyOptions() };
-            try {
-                await ctx.saveChat();
-                if (pending === onAbort) dismiss();
-                renderWaitingTurns();
-            } catch {
-                if (previousDraft) anchor.extra.manualRelayDraft = previousDraft;
-                else delete anchor.extra.manualRelayDraft;
-                dialog.inert = false;
-                status.textContent = '暂存失败，请重试。';
-            }
-        };
-        dialog.querySelector('[data-copy]').onclick = () => copyPrompt(prompt, status);
-        historyButton.onclick = () => {
-            repairHistory = !repairHistory;
-            refreshPrompt();
-        };
-        formatOption.onchange = () => {
-            const prefs = ctx.extensionSettings.manualRelay ??= {};
-            prefs.codeBlockReply = formatOption.checked;
-            ctx.saveSettingsDebounced();
-            refreshPrompt();
-        };
-        save.onclick = () => {
+        cancel.onclick = previousDraft ? () => commitDraft(null) : dismiss;
+        park.onclick = parkTurn;
+        dialog.querySelector('[data-save]').onclick = () => {
             if (chatIdentity() !== chat || signal?.aborted) return finish();
-            if (reply.value.trim()) finish(processReply(reply.value, replyOptions()));
+            if (dialog.inert) return;
+            const text = fields.answer();
+            if (!text.trim()) return;
+            if (previousDraft) return commitDraft(null, createAnswer(character, text));
+            finish(text);
         };
         document.body.append(dialog);
         try {
             dialog.showModal();
-            refreshPrompt();
-        } catch { finish(); }
+            if (viewport) {
+                fitKeyboard();
+                viewport.addEventListener('resize', fitKeyboard);
+                viewport.addEventListener('scroll', fitKeyboard);
+            }
+        } catch (error) {
+            finish();
+            window.toastr?.error(error.message);
+        }
     });
 }
 
@@ -464,9 +479,18 @@ const nativeFetch = window.fetch;
 async function relayFetch(input, init) {
     const forward = () => nativeFetch.call(window, input, init);
     const request = input instanceof Request ? input : null;
-    const url = new URL(request ? request.url : input, document.baseURI);
     const method = init?.method ?? request?.method ?? 'GET';
-    if (method.toUpperCase() !== 'POST' || url.origin !== location.origin ||
+    if (method.toUpperCase() !== 'POST') return forward();
+    const target = request?.url ?? String(input);
+    if (savingTurn && target === '/api/chats/save' && savingTurn.chat === chatIdentity()) {
+        const attempt = savingTurn;
+        const result = await forward();
+        attempt.ok = result.ok;
+        return result;
+    }
+    if (!target.includes(prefix)) return forward();
+    const url = new URL(target, document.baseURI);
+    if (url.origin !== location.origin ||
         (url.pathname !== prefix + 'status' && url.pathname !== prefix + 'generate')) return forward();
 
     const body = init?.body ?? (request ? await request.clone().text() : null);
@@ -504,38 +528,37 @@ function setField(id, value, event) {
     field.dispatchEvent(new Event(event, { bubbles: true }));
 }
 
-function setConnection(api, source, url, modelName) {
+function setConnection({ api, source, url = '', model: modelName = '' }) {
     setField('custom_api_url_text', url, 'input');
     setField('custom_model_id', modelName, 'input');
     setField('chat_completion_source', source, 'change');
     setField('main_api', api, 'change');
 }
 
-async function applyMode(enabled) {
+function applyMode(enabled) {
     const ctx = context();
     const prefs = ctx.extensionSettings.manualRelay ??= {};
     const settings = ctx.chatCompletionSettings;
-    const core = await import('../../../../script.js');
+    const changed = prefs.enabled !== enabled;
+    prefs.enabled = enabled;
     core.cancelStatusCheck();
     if (enabled) {
         prefs.previous ??= {
             api: ctx.mainApi, source: settings.chat_completion_source,
             url: settings.custom_url, model: settings.custom_model,
         };
-        setConnection('openai', 'custom', endpoint, model);
+        setConnection(manualConnection);
         core.setOnlineStatus('手动转发');
     } else if (prefs.previous) {
-        const old = prefs.previous;
-        setConnection(old.api, old.source, old.url ?? '', old.model ?? '');
+        setConnection(prefs.previous);
         delete prefs.previous;
     }
-    prefs.enabled = enabled;
     const checkbox = document.getElementById('manual-relay-mode');
     if (checkbox) checkbox.checked = enabled;
-    ctx.saveSettingsDebounced();
+    if (changed) ctx.saveSettingsDebounced();
 }
 
-async function initializeMode() {
+function initializeMode() {
     const ctx = context();
     const settingsPanel = document.querySelector('#extensions_settings, #extensions_settings2');
     if (!settingsPanel || document.getElementById('manual-relay-mode')) return;
@@ -559,11 +582,12 @@ async function initializeMode() {
     if (toolbox) toolbox.after(drawer);
     else settingsPanel.append(drawer);
     checkbox.onchange = () => applyMode(checkbox.checked);
-    if (checkbox.checked) await applyMode(true);
+    ctx.eventSource.makeFirst(ctx.eventTypes.MESSAGE_RECEIVED, finishNativeReply);
+    if (checkbox.checked) applyMode(true);
 }
 
-export async function restoreConnection() {
-    if (context().extensionSettings.manualRelay?.previous) await applyMode(false);
+export function restoreConnection() {
+    if (context().extensionSettings.manualRelay?.previous) applyMode(false);
 }
 
 const host = context();
@@ -579,9 +603,9 @@ function keepManualConnection() {
     const ctx = context();
     if (!ctx.extensionSettings.manualRelay?.enabled) return;
     const settings = ctx.chatCompletionSettings;
-    if (ctx.mainApi !== 'openai' || settings.chat_completion_source !== 'custom' ||
-        settings.custom_url !== endpoint || ctx.onlineStatus === 'no_connection') {
-        return applyMode(true);
+    if (ctx.mainApi !== manualConnection.api || settings.chat_completion_source !== manualConnection.source ||
+        settings.custom_url !== endpoint || settings.custom_model !== model || ctx.onlineStatus === 'no_connection') {
+        applyMode(true);
     }
 }
 host.eventSource.on(host.eventTypes.GENERATION_AFTER_COMMANDS, (_type, _options, dryRun) => {

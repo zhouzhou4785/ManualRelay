@@ -4,13 +4,10 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
-const source = fs.readFileSync(path.join(__dirname, '..', 'index.js'), 'utf8');
-const sandbox = vm.createContext({
-    AbortController, setTimeout, clearTimeout,
-    window: { SillyTavern: { getContext: () => ({ eventSource: { on() {} }, eventTypes: {} }) } },
-});
-vm.runInContext(source.replace(/^export /gm, ''), sandbox);
-const processReply = sandbox.processReply;
+const textTools = require('../relay-text.js');
+const { processReply } = textTools;
+const source = fs.readFileSync(path.join(__dirname, '..', 'index.js'), 'utf8')
+    .replace(/^import .* from '.*';/gm, '').replace(/^export /gm, '');
 const spacing = { doubleNewlines: true };
 const placeholder = { ensureStatusPlaceholder: true };
 const both = { ...spacing, ...placeholder };
@@ -90,7 +87,9 @@ function createHost(saved = { manualRelay: { enabled: false } }, fetchImpl = asy
         saveSettingsDebounced() { persisted = structuredClone(this.extensionSettings); },
     };
     const env = vm.createContext({
-        AbortController, setTimeout, clearTimeout,
+        ...textTools,
+        core: { itemizedPrompts: [] },
+        AbortController, DOMException, setTimeout, clearTimeout,
         window: {
             SillyTavern: { getContext: () => ctx },
             fetch: (url, init) => { requests.push({ url, init }); return fetchImpl(url, init); },
@@ -102,7 +101,10 @@ function createHost(saved = { manualRelay: { enabled: false } }, fetchImpl = asy
         },
         location: { origin: 'https://example.test' }, URL, Request, Response,
     });
-    vm.runInContext(source.replace(/^export /gm, ''), env);
+    vm.runInContext(source, env);
+    ctx.saveChat = async () => {
+        await env.window.fetch('/api/chats/save', { method: 'POST', body: '{}' });
+    };
     return { env, ctx, appended, requests, get persisted() { return persisted; } };
 }
 
@@ -154,23 +156,37 @@ test('confirming a pasted reply applies saved options to normal and streaming re
     }
 });
 
+test('restore the selected formatting after host cleanup only for a direct relay reply', () => {
+    const host = createHost({ manualRelay: { enabled: true, ...both } });
+    host.ctx.powerUserSettings = { collapse_newlines: true, trim_sentences: true };
+    host.ctx.chat = [
+        { mes: '一\n二', extra: { api: 'custom', model: 'manual-relay' } },
+        { mes: '三\n四', extra: { api: 'manual', model: 'manual-relay' } },
+        { mes: '五\n六', extra: { api: 'custom', model: 'other' } },
+    ];
+    for (const index of host.ctx.chat.keys()) host.env.finishNativeReply(index, 'normal');
+    assert.deepEqual(host.ctx.chat.map(m => m.mes), ['一\n\n二\n\n' + tag, '三\n四', '五\n六']);
+});
+
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
 test('a parked turn releases generation and resumes only on its own user message', async () => {
     const host = createHost();
-    host.env.DOMException = DOMException;
     host.env.document.body.dataset = {};
     const anchor = { is_user: true, mes: '原问题' };
     const messages = [{ role: 'user', content: anchor.mes }];
     host.ctx.chat = [anchor];
-    host.ctx.saveChat = async () => {};
     host.ctx.addOneMessage = () => {};
     host.ctx.eventSource.emit = async () => {};
     let stops = 0;
     host.ctx.stopGeneration = () => { stops++; };
     const turn = host.env.askForReply(messages, '角色甲', new AbortController().signal, anchor);
     const first = host.appended[0];
-    first.querySelector('#relay-answer').value = '半句';
+    const field = first.querySelector('#relay-answer');
+    const malformed = '{\\"状态\\": 1}';
+    field.value = malformed;
+    field.oninput();
+    first.querySelector('[data-repair-reply]').onclick();
     const parked = assert.rejects(turn, { name: 'AbortError' });
     await first.querySelector('[data-park]').onclick();
     await parked;
@@ -182,16 +198,58 @@ test('a parked turn releases generation and resumes only on its own user message
     host.ctx.chat = [restored];
     const saving = host.env.resumeTurn(restored);
     const reopened = host.appended[1];
-    assert.equal(reopened.querySelector('#relay-answer').value, '半句');
+    assert.equal(reopened.querySelector('#relay-answer').value, '{"状态": 1}');
+    reopened.querySelector('[data-repair-reply]').onclick();
+    assert.equal(reopened.querySelector('#relay-answer').value, malformed);
     assert.equal(reopened.querySelector('#relay-prompt').value, '[user]\n原问题');
     reopened.querySelector('#relay-answer').value = '完整回复';
-    reopened.querySelector('[data-save]').onclick();
+    await reopened.querySelector('[data-save]').onclick();
     await saving;
     assert.equal(host.ctx.chat[1].mes, '完整回复');
     assert.equal(host.ctx.chat[1].name, '角色甲');
     assert.equal(restored.extra.manualRelayDraft, undefined);
     await host.env.resumeTurn(restored);
     assert.equal(host.ctx.chat.length, 2);
+    assert.equal(host.requests.filter(r => r.url === '/api/chats/save').length, 2);
+});
+
+test('failed park and resume keep the draft editable, with one reply after retry', async () => {
+    let offline = true;
+    const host = createHost(undefined, async url => {
+        if (url === '/api/chats/save') return new Response('', { status: offline ? 503 : 200 });
+        return tokenResponse(1);
+    });
+    const anchor = { is_user: true, mes: '天气' };
+    host.ctx.chat = [anchor];
+    host.ctx.stopGeneration = () => {};
+    host.ctx.eventSource.emit = async () => {};
+    host.ctx.addOneMessage = () => {};
+    host.env.document.body.dataset = {};
+    const turn = host.env.askForReply([{ role: 'user', content: anchor.mes }], '角色', undefined, anchor);
+    const parked = assert.rejects(turn, { name: 'AbortError' });
+    const first = host.appended[0];
+    first.querySelector('#relay-answer').value = '草稿';
+    await first.querySelector('[data-park]').onclick();
+    assert.equal(first.open, true);
+    assert.equal(anchor.extra.manualRelayDraft, undefined);
+    offline = false;
+    await first.querySelector('[data-park]').onclick();
+    await parked;
+    const saving = host.env.resumeTurn(anchor);
+    const dialog = host.appended[1];
+    const text = dialog.querySelector('#relay-answer');
+    assert.equal(text.value, '草稿');
+    text.value = '完整回复';
+    offline = true;
+    await dialog.querySelector('[data-save]').onclick();
+    assert.equal(dialog.open, true);
+    assert.equal(text.value, '完整回复');
+    assert.equal(host.ctx.chat.length, 1);
+    assert.equal(anchor.extra.manualRelayDraft.reply, '草稿');
+    offline = false;
+    await dialog.querySelector('[data-save]').onclick();
+    await saving;
+    assert.deepEqual(host.ctx.chat.map(m => m.mes), ['天气', '完整回复']);
 });
 const tokenResponse = count => Response.json({ count, ids: Array.from({ length: count }, (_, i) => i) });
 
@@ -369,6 +427,20 @@ test('status JSON stays verbatim through two copies with role, name and content 
     }
 });
 
+test('inline media is represented once as a short attachment label in the prompt and parked snapshot', () => {
+    const url = 'data:image/png;base64,' + 'A'.repeat(1000000);
+    const attachment = { type: 'image_url', image_url: { url } };
+    const remote = { type: 'image_url', image_url: { url: 'https://example.org/photo.png' } };
+    const messages = [{ role: 'user', content: [{ type: 'text', text: '看这里' }, attachment, remote] }];
+    const snapshot = textTools.preparePrompt(messages);
+    assert.match(snapshot.original, /看这里\n\[图片，/);
+    assert.equal(snapshot.original.includes(remote.image_url.url), true);
+    assert.ok(snapshot.original.length < 200);
+    assert.ok(JSON.stringify(snapshot.messages).length < 300);
+    assert.equal(textTools.preparePrompt(snapshot.messages).original, snapshot.original);
+    assert.equal(attachment.image_url.url, url);
+});
+
 test('repair is optional, reversible and confined to invalid JSON in assistant text', async () => {
     const host = createHost();
     const bad = '<status>\n[{\\"op\\":\\"replace\\",\\"path\\":\\"/好感度\\",\\"value\\":71}]\n</status>';
@@ -403,7 +475,7 @@ test('repair is optional, reversible and confined to invalid JSON in assistant t
 });
 
 test('quote repair leaves unrelated escapes, valid JSON and incomplete blocks alone', () => {
-    const repair = sandbox.repairStatusQuotes;
+    const repair = textTools.repairStatusQuotes;
     for (const text of [
         '她说 \\"好\\"。<div class=\\"x\\"></div>',
         '{"台词":"她说：\\"好\\"","url":"https://example.org/","换行":"\\n"}',
