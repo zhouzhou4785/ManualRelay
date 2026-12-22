@@ -28,6 +28,8 @@ https://github.com/zhouzhou4785/ManualRelay
 
 点复制按钮旁的模型名可切换 token 估算参考。GPT 使用 gpt-4o 分词，Claude 使用 Claude，Gemini 使用 Gemma 近似估算，DeepSeek 使用 DeepSeek。酒馆可能在首次使用时下载分词数据。数字按实际复制的文本估算，切换选项只影响计数。旧版 GPT 选项会自动合并，选择会保留。
 
+聊天楼层使用酒馆自己的分词设置，数字可能与弹窗不同。在酒馆「用户设置」中打开「显示消息 Token 数」即可查看。旧楼层缺少计数时，在对应聊天中打开「用户设置 → 调试菜单 → Backfill token counters」，可重算当前聊天的所有消息。
+
 ## 粘贴回复
 
 - **自动补齐双换行** 给相邻的正文行补空行，保留已有空行和围栏代码块内部的排版。

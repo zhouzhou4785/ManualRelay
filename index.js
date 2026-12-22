@@ -90,22 +90,45 @@ function chatIdentity() {
     return JSON.stringify([ctx.groupId, ctx.characterId, ctx.getCurrentChatId()]);
 }
 
+// Use the same counter as SillyTavern for saved floors, including reasoning.
+// The selector in the dialog applies only to the prompt preview.
+async function countFloor(ctx, message) {
+    if (!ctx.powerUserSettings?.message_token_count_enabled) return;
+    const text = (message.extra.reasoning || '') + message.mes;
+    try {
+        const count = await ctx.getTokenCountAsync(text, 0);
+        if (count > 0 && text === (message.extra.reasoning || '') + message.mes) {
+            message.extra.token_count = count;
+        }
+    } catch {
+        // A tokenizer failure must not discard the user's pasted reply.
+    }
+}
+
 // The host may collapse newlines or trim the final marker after handoff.
 // Run the selected formatting on the resulting text before other listeners see it.
-function finishNativeReply(index, type) {
+async function finishNativeReply(index, type) {
     if (type !== 'normal') return;
     const ctx = context();
     const message = ctx.chat[index];
     if (message?.extra?.api !== 'custom' || message.extra.model !== model) return;
     const prefs = ctx.extensionSettings.manualRelay;
     const settings = ctx.powerUserSettings;
-    if (!prefs?.enabled || !(settings.collapse_newlines || settings.trim_sentences)) return;
-    const text = processReply(message.mes, prefs);
-    if (text === message.mes) return;
+    if (!prefs?.enabled) return;
+    const text = settings.collapse_newlines || settings.trim_sentences
+        ? processReply(message.mes, prefs) : message.mes;
+    const changed = text !== message.mes;
+    if (!changed && (message.extra.token_count || !settings.message_token_count_enabled)) return;
     message.mes = text;
+    if (settings.message_token_count_enabled) {
+        await countFloor(ctx, message);
+        if (ctx.chat[index] !== message) return;
+        const counter = document.querySelector(`#chat .mes[mesid="${index}"] .tokenCounterDisplay`);
+        if (counter && message.extra.token_count) counter.textContent = message.extra.token_count + 't';
+    }
     if (message.swipes) {
         core.syncMesToSwipe(index);
-        ctx.updateMessageBlock(index, message);
+        if (changed) ctx.updateMessageBlock(index, message);
     }
 }
 
@@ -411,6 +434,11 @@ function askForReply(messages, character, signal, anchor = null) {
             status.textContent = '保存中…';
             let at;
             try {
+                if (answer) {
+                    await countFloor(ctx, answer);
+                    if (pending !== onAbort || chatIdentity() !== chat || anchor.extra?.manualRelayDraft !== previousDraft) return finish();
+                    answer.swipe_info[0].extra = { ...answer.extra };
+                }
                 at = await saveTurn(ctx, anchor, draft, answer);
             } catch {
                 dialog.inert = false;

@@ -172,6 +172,12 @@ const settle = () => new Promise(resolve => setImmediate(resolve));
 
 test('a parked turn releases generation and resumes only on its own user message', async () => {
     const host = createHost();
+    host.ctx.powerUserSettings = { message_token_count_enabled: true };
+    host.ctx.getTokenCountAsync = async (text, padding) => {
+        assert.equal(text, '完整回复');
+        assert.equal(padding, 0);
+        return 27;
+    };
     host.env.document.body.dataset = {};
     const anchor = { is_user: true, mes: '原问题' };
     const messages = [{ role: 'user', content: anchor.mes }];
@@ -207,6 +213,8 @@ test('a parked turn releases generation and resumes only on its own user message
     await saving;
     assert.equal(host.ctx.chat[1].mes, '完整回复');
     assert.equal(host.ctx.chat[1].name, '角色甲');
+    assert.equal(host.ctx.chat[1].extra.token_count, 27);
+    assert.equal(host.ctx.chat[1].swipe_info[0].extra.token_count, 27);
     assert.equal(restored.extra.manualRelayDraft, undefined);
     await host.env.resumeTurn(restored);
     assert.equal(host.ctx.chat.length, 2);
