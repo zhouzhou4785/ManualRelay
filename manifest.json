@@ -6,9 +6,6 @@
     "js": "index.js",
     "css": "style.css",
     "author": "Manual Relay contributors",
-    "version": "1.6.1",
-    "hooks": {
-        "disable": "restoreConnection",
-        "delete": "restoreConnection"
-    }
+    "version": "1.6.2",
+    "auto_update": true
 }
