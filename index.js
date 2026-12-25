@@ -1,8 +1,7 @@
 import { preparePrompt, processReply, repairStatusQuotes } from './relay-text.js';
 import * as core from '../../../../script.js';
 
-// SillyTavern's Custom source POSTs the assembled messages to its own backend.
-// Answer just that transport, and only when the request selects our reserved URL.
+// Only handle requests for the reserved endpoint.
 const endpoint = 'https://manual-relay.invalid/v1';
 const prefix = '/api/backends/chat-completions/';
 const model = 'manual-relay';
@@ -90,7 +89,6 @@ function chatIdentity() {
     return JSON.stringify([ctx.groupId, ctx.characterId, ctx.getCurrentChatId()]);
 }
 
-// Use the same counter as SillyTavern for saved floors, including reasoning.
 // The selector in the dialog applies only to the prompt preview.
 async function countFloor(ctx, message) {
     if (!ctx.powerUserSettings?.message_token_count_enabled) return;
@@ -532,7 +530,7 @@ async function relayFetch(input, init) {
         return Response.json({ data: [{ id: model, object: 'model' }] });
     }
     if (!Array.isArray(data.messages) || !data.messages.length) {
-        throw new Error('酒馆没有提供本轮消息。');
+        throw new Error('本轮消息为空。');
     }
     if (data.type === 'quiet') {
         throw new Error('手动连接只处理聊天，请从角色聊天框发送消息。');
